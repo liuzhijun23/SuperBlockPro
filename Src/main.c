@@ -48,6 +48,7 @@ typedef enum
 
 #define NUMBER_MS         1800u
 #define NUMBER_GAP_MS      250u
+#define REVEAL_COLUMN_MS   100u
 #define PASS_MS           2600u
 #define PASS_BLINK_MS     1200u
 #define BOARD_BLINK_MS     180u
@@ -129,6 +130,209 @@ static void Rotate_Update(u32 now)
     }
 }
 
+#define BLOCK_STABLE_MS  150u
+#define ERROR_BLINK_MS   200u
+
+/* Each byte is one row, bit 0 on the left. Unique rotations, no reflection. */
+static const u32 block_shapes[16][4] = {
+    { 0x00000F01u, 0x01010103u, 0x0000080Fu, 0x03020202u }, /* Red L */
+    { 0x00010307u, 0x00040607u, 0x00070604u, 0x00070301u }, /* Kite */
+    { 0x00020703u, 0x00020706u, 0x00060702u, 0x00030702u }, /* Fish */
+    { 0x00000705u, 0x00030103u, 0x00000507u, 0x00030203u }, /* Small U */
+    { 0x00020207u, 0x00040704u, 0x00070202u, 0x00010701u }, /* Green T */
+    { 0x00010303u, 0x00000607u, 0x00030302u, 0x00000703u }, /* P */
+    { 0x00030604u, 0x00060301u, 0x00010306u, 0x00040603u }, /* W */
+    { 0x00000F09u, 0x03010103u, 0x0000090Fu, 0x03020203u }, /* Large U */
+    { 0x00000F06u, 0x01030301u, 0x0000060Fu, 0x02030302u }, /* Blue steps */
+    { 0x00010107u, 0x00040407u, 0x00070404u, 0x00070101u }, /* Triangle */
+    { 0x02020702u, 0x00040F04u, 0x02070202u, 0x00020F02u }, /* Large cross */
+    { 0x00000306u, 0x00020301u },                           /* Small Z */
+    { 0x0000000Fu, 0x01010101u },                           /* Yellow bar */
+    { 0x00050702u, 0x00030603u, 0x00020705u, 0x00060306u }, /* Rocket */
+    { 0x00020702u },                                        /* Small cross */
+    { 0x00000E07u, 0x01030302u }                            /* Large Z */
+};
+
+static struct {
+    uint64_t sample;
+    uint64_t errors;
+    uint64_t placed[16];
+    u32 changed;
+    u32 blink_started;
+    u8 count;
+    u8 pending;
+    u8 phase;
+} blocks;
+
+static u8 Block_Color(uint64_t cells)
+{
+    u8 i, angle;
+
+    if (!cells)
+        return NONE;
+    while (!(cells & 0xFFu))
+        cells >>= 8;
+    while (!(cells & 0x0101010101010101ULL))
+        cells >>= 1;
+
+    for (i = 0; i < 16; ++i)
+        for (angle = 0; angle < 4; ++angle)
+            if (cells == block_shapes[i][angle])
+                return (u8)(1u << (i / 4u));
+    return NONE;
+}
+
+/* Split simultaneous, separated additions without connecting across row edges. */
+static uint64_t Block_Component(uint64_t cells)
+{
+    uint64_t part = cells & (0ULL - cells);
+    uint64_t previous;
+    do
+    {
+        previous = part;
+        part |= cells & ((previous << 8) | (previous >> 8) |
+                         ((previous & 0x7F7F7F7F7F7F7F7FULL) << 1) |
+                         ((previous & 0xFEFEFEFEFEFEFEFEULL) >> 1));
+    } while (part != previous);
+    return part;
+}
+
+static void Block_Check(uint64_t target)
+{
+    uint64_t added = blocks.sample;
+    u8 i = 0;
+
+    /* Keep intact pieces separate even when the next piece touches them. */
+    blocks.errors = 0;
+    while (i < blocks.count)
+    {
+        uint64_t part = blocks.placed[i];
+        if ((added & part) != part)
+        {
+            blocks.placed[i] = blocks.placed[--blocks.count];
+            continue;
+        }
+        added &= ~part;
+        ++i;
+    }
+
+    while (added)
+    {
+        uint64_t part = Block_Component(added);
+        added &= ~part;
+        if (Block_Color(part))
+            blocks.placed[blocks.count++] = part;
+        else
+        {
+            /* A partially seated piece can first look like a smaller shape. */
+            for (i = 0; i < blocks.count; ++i)
+            {
+                if (Block_Color(blocks.placed[i] | part))
+                {
+                    blocks.placed[i] |= part;
+                    part = 0;
+                    break;
+                }
+            }
+            /* Unknown groups have no reliable boundary. Only flag excess cells. */
+            blocks.errors |= part & ~target;
+        }
+    }
+
+    for (i = 0; i < blocks.count; ++i)
+    {
+        uint64_t part = blocks.placed[i];
+        if ((part & ~target) || !(Block_Color(part) & level_arr[curr_level].color))
+            blocks.errors |= part;
+    }
+}
+
+/* Reveal whole columns from left to right, keeping earlier columns lit. */
+static void Game_ShowPuzzle(u32 elapsed)
+{
+    static u8 frames[2][8];
+    static u8 next_frame;
+    static u8 last_mask;
+    const u8 *target = level_arr[curr_level].data;
+    u8 mask = 1u;
+    u8 columns = 0u;
+    u8 row;
+
+    if (elapsed >= 7u * REVEAL_COLUMN_MS)
+    {
+        disp_ptr = target;
+        return;
+    }
+
+    for (row = 0; row < 8u; ++row)
+        columns |= target[row];
+    while (mask && !(columns & mask))
+        mask <<= 1;
+    mask = (u8)((mask << (elapsed / REVEAL_COLUMN_MS + 1u)) - 1u);
+    if ((columns & mask) == columns)
+    {
+        disp_ptr = target;
+        return;
+    }
+    if (mask == last_mask && disp_ptr == frames[next_frame ^ 1u])
+        return;
+
+    for (row = 0; row < 8u; ++row)
+        frames[next_frame][row] = target[row] & mask;
+    last_mask = mask;
+    disp_ptr = frames[next_frame];
+    next_frame ^= 1u;
+}
+
+static u8 Game_CheckBoard(u32 now)
+{
+    static u8 frames[2][8];
+    static u8 next_frame;
+    u8 pressed[8];
+    uint64_t sample, target, frame;
+    u8 phase;
+
+    if (!Board_ReadPressed(pressed))
+        return 0u;
+    /* STM32 is little endian: the first row occupies the low byte. */
+    memcpy(&sample, pressed, sizeof(sample));
+    memcpy(&target, level_arr[curr_level].data, sizeof(target));
+    if (sample != blocks.sample)
+    {
+        blocks.sample = sample;
+        blocks.changed = now;
+        blocks.pending = 1u;
+    }
+    if (blocks.pending && (sample == target || now - blocks.changed >= BLOCK_STABLE_MS))
+    {
+        Block_Check(target);
+        blocks.pending = 0u;
+        blocks.blink_started = now;
+        blocks.phase = 2u;
+    }
+    if (!blocks.errors)
+    {
+        if (game_state == GAME_TIMED_EXPIRED)
+            disp_ptr = level_arr[curr_level].data;
+        else
+            Game_ShowPuzzle(now - state_started);
+        return sample == target;
+    }
+
+    phase = (u8)(((now - blocks.blink_started) / ERROR_BLINK_MS) & 1u);
+    if (phase == blocks.phase && disp_ptr != level_arr[curr_level].data)
+        return 0u;
+    blocks.phase = phase;
+    if (phase)
+        frame = target & ~blocks.errors;
+    else
+        frame = target | blocks.errors;
+    memcpy(frames[next_frame], &frame, sizeof(frame));
+    disp_ptr = frames[next_frame];
+    next_frame ^= 1u;
+    return 0u;
+}
+
 static void Game_Enter(GameState state, u32 now)
 {
     game_state = state;
@@ -139,6 +343,7 @@ static void Game_Enter(GameState state, u32 now)
     {
         u16 number = curr_level + 1u;
         Audio_CancelCountdown();
+        memset(&blocks, 0, sizeof(blocks));
         timed_result = 0u;
         progress_val = 0u;
         MLED1 = MLED2 = 0u;
@@ -155,6 +360,9 @@ static void Game_Enter(GameState state, u32 now)
         Audio_PlayPass();
         break;
     case GAME_PLAY:
+        Game_ShowPuzzle(0u);
+        ledColor = level_arr[curr_level].color;
+        break;
     case GAME_WAIT_CLEAR:
         disp_ptr = level_arr[curr_level].data;
         ledColor = level_arr[curr_level].color;
@@ -178,7 +386,7 @@ static void Game_Enter(GameState state, u32 now)
         break;
     case GAME_TIMED_PLAY:
         last_countdown_second = 0u;
-        disp_ptr = level_arr[curr_level].data;
+        Game_ShowPuzzle(0u);
         ledColor = level_arr[curr_level].color;
         progress_val = 100u;
         MLED1 = MLED2 = 1u;
@@ -270,8 +478,7 @@ static void Game_Update(u32 now)
             /* Round up so a running timer never displays zero before expiry. */
             progress_val = (u8)((remaining * 100u +
                                 TIMED_LIMIT_MS - 1u) / TIMED_LIMIT_MS);
-            if (Board_ReadPressed(pressed) &&
-                memcmp(pressed, level_arr[curr_level].data, sizeof(pressed)) == 0)
+            if (Game_CheckBoard(now))
             {
                 timed_result = 1u;
                 result_image = Game_Grade(elapsed);
@@ -286,8 +493,7 @@ static void Game_Update(u32 now)
         }
         break;
     case GAME_TIMED_EXPIRED:
-        if (Board_ReadPressed(pressed) &&
-            memcmp(pressed, level_arr[curr_level].data, sizeof(pressed)) == 0)
+        if (Game_CheckBoard(now))
         {
             Game_Enter(GAME_CELEBRATE, now);
         }
@@ -297,8 +503,7 @@ static void Game_Update(u32 now)
             Game_Advance(now);
         break;
     case GAME_PLAY:
-        if (Board_ReadPressed(pressed) &&
-            memcmp(pressed, level_arr[curr_level].data, sizeof(pressed)) == 0)
+        if (Game_CheckBoard(now))
         {
             Game_Enter(GAME_CELEBRATE, now);
         }
