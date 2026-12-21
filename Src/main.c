@@ -234,6 +234,13 @@ static void Block_Check(uint64_t target)
                     break;
                 }
             }
+            /* A single stuck sense line looks like eight keys in one column.
+             * Suppress only this warning, never change the board used to pass. */
+            u8 column = (u8)part;
+            if (column && !(column & (column - 1u)) &&
+                part == 0x0101010101010101ULL * column)
+                continue;
+
             /* Unknown groups have no reliable boundary. Only flag excess cells. */
             blocks.errors |= part & ~target;
         }
